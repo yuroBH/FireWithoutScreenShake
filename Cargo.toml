@@ -1,0 +1,31 @@
+[package]
+name = "fire_without_screen_shake"
+version = "1.2.0"
+authors = ["yuroBH"]
+description = "Fire without screen shake standalone mod by yuroBH"
+edition = "2021"
+
+[lib]
+name = "fire_without_screen_shake"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 4
+panic = "abort"
+strip = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
