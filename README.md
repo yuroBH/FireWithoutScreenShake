@@ -73,12 +73,11 @@ reticle_shake=true
 
 ## Notes
 
-1. **Supported game version only**: This mod is written for LMB 0.8.1 and the GTA6 1.0.2.1 executable. Updating the game or launcher changes function addresses, and the mod may stop working or even crash the game. Remove the mod before updating the game.
-2. **Works alongside vanilla Menyoo**: This mod can be used together with vanilla Menyoo DX12 4.3.2. Menyoo opens with `F7` by default and this mod uses `Space + T`, so they do not conflict.
-3. **Overlapping features**: Menyoo's built-in `no_recoil_perfect_acc` partially overlaps with Module 1 of this mod. They have been tested together; if the combined effect feels unnatural, disable it in Menyoo or turn off the corresponding module here.
-4. **Single-player / offline use only**: Do not use this in online or competitive environments. Back up your saves and `mods\` directory before using third-party mods; you use this mod at your own risk.
-5. **If the menu does not open**: Make sure the game window is in the foreground, then hold `Space + T` together for about 0.2 seconds. If it still does not work, check `mods\FireWithoutScreenShake.log` for hook installation failures.
-6. **Uninstall**: Exit the game and delete `mods\FireWithoutScreenShake.dll`, `FireWithoutScreenShake.ini`, and `FireWithoutScreenShake.log`. No game files are modified.
+1. **Works alongside vanilla Menyoo**: This mod can be used together with vanilla Menyoo DX12 4.3.2. Menyoo opens with `F7` by default and this mod uses `Space + T`, so they do not conflict.
+2. **Overlapping features**: Menyoo's built-in `no_recoil_perfect_acc` partially overlaps with Module 1 of this mod. They have been tested together; if the combined effect feels unnatural, disable it in Menyoo or turn off the corresponding module here.
+3. **Single-player / offline use only**: Do not use this in online or competitive environments. Back up your saves and `mods\` directory before using third-party mods; you use this mod at your own risk.
+4. **If the menu does not open**: Make sure the game window is in the foreground, then hold `Space + T` together for about 0.2 seconds. If it still does not work, check `mods\FireWithoutScreenShake.log` for hook installation failures.
+5. **Uninstall**: Exit the game and delete `mods\FireWithoutScreenShake.dll`, `FireWithoutScreenShake.ini`, and `FireWithoutScreenShake.log`. No game files are modified.
 
 ## Files
 

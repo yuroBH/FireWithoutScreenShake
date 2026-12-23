@@ -73,12 +73,11 @@ reticle_shake=true
 
 ## 注意事项
 
-1. **只适配当前这个游戏版本**：本模组针对 LMB 0.8.1 与 GTA6 1.0.2.1 可执行文件编写。游戏本体或加载器更新后，函数地址会变化，模组可能失效甚至导致崩溃；更新游戏后请先移除本模组。
-2. **可以与原版 Menyoo 共存**：本模组和原版 Menyoo DX12 4.3.2 可以同时使用。Menyoo 默认用 `F7` 打开，本模组用 `空格 + T`，两者不冲突。
-3. **功能有重叠时按需关闭**：Menyoo 自带的 `no_recoil_perfect_acc` 和本模组的模块 1 功能有部分重叠。实测可以共存；如果你觉得效果叠加后不自然，可以在 Menyoo 里关闭它，或关闭本模组的对应模块。
-4. **仅建议在单机 / 离线环境使用**：请勿在联机或竞技环境中使用；使用第三方模组前建议先备份存档和 `mods\` 目录，因使用模组产生的风险由使用者自行承担。
-5. **菜单打不开时**：先确认游戏窗口在前台，再同时按住 `空格 + T` 约 0.2 秒；如果仍然无效，查看 `mods\FireWithoutScreenShake.log` 里是否有 hook 安装失败的记录。
-6. **卸载方法**：退出游戏后删除 `mods\FireWithoutScreenShake.dll`、`FireWithoutScreenShake.ini`、`FireWithoutScreenShake.log` 即可，不会修改游戏本体文件。
+1. **可以与原版 Menyoo 共存**：本模组和原版 Menyoo DX12 4.3.2 可以同时使用。Menyoo 默认用 `F7` 打开，本模组用 `空格 + T`，两者不冲突。
+2. **功能有重叠时按需关闭**：Menyoo 自带的 `no_recoil_perfect_acc` 和本模组的模块 1 功能有部分重叠。实测可以共存；如果你觉得效果叠加后不自然，可以在 Menyoo 里关闭它，或关闭本模组的对应模块。
+3. **仅建议在单机 / 离线环境使用**：请勿在联机或竞技环境中使用；使用第三方模组前建议先备份存档和 `mods\` 目录，因使用模组产生的风险由使用者自行承担。
+4. **菜单打不开时**：先确认游戏窗口在前台，再同时按住 `空格 + T` 约 0.2 秒；如果仍然无效，查看 `mods\FireWithoutScreenShake.log` 里是否有 hook 安装失败的记录。
+5. **卸载方法**：退出游戏后删除 `mods\FireWithoutScreenShake.dll`、`FireWithoutScreenShake.ini`、`FireWithoutScreenShake.log` 即可，不会修改游戏本体文件。
 
 ## 文件说明
 
