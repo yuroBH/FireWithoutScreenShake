@@ -182,7 +182,7 @@ fn install_shot_hook(base: u64, local_player_ped_rva: u64) -> Result<(), &'stati
 // ============================================================================
 const RECOIL_CAM_SHAKE_APPLY_RVA: u64 = 0x0073_8060;
 const RECOIL_CAM_SHAKE_MODIFIER_VT_RVA: u64 = 0x066c_8430;
-const RECOIL_CAM_SHAKE_HOLD_US: u64 = 1_500_000;
+const RECOIL_CAM_SHAKE_HOLD_US: u64 = 800_000;
 const RECOIL_CAM_SHAKE_PROLOGUE: [u8; 29] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0xC5, 0x78, 0x29, 0x44,
     0x24, 0x40, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20,
@@ -379,6 +379,7 @@ extern "system" fn recoil_cam_eval_detour(rcx: u64, rdx: u64) -> u64 {
     if orbit > 0x10000
         && rcx == orbit.wrapping_add(RECOIL_CAM_EVAL_ORBIT_ARG_OFF)
         && MOD_SCREEN_SHAKE.load(Ordering::Relaxed)
+        && firing_within(RECOIL_CAM_SHAKE_HOLD_US)
     {
         if CAM_EVAL_ORBIT_OK.load(Ordering::Relaxed) != orbit {
             // One validation covers all four kick fields (+0x50 .. +0x52C).
@@ -402,7 +403,10 @@ extern "system" fn recoil_cam_node_detour(rcx: u64, rdx: u64) -> u64 {
     }
     let orig: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(tramp as usize) };
     let ret = orig(rcx, rdx);
-    if rdx > 0x10000 && MOD_SCREEN_SHAKE.load(Ordering::Relaxed) {
+    if rdx > 0x10000
+        && MOD_SCREEN_SHAKE.load(Ordering::Relaxed)
+        && firing_within(RECOIL_CAM_SHAKE_HOLD_US)
+    {
         refresh_cam_sway_nodes();
         let a = CAM_SWAY_NODE_A.load(Ordering::Relaxed);
         let b = CAM_SWAY_NODE_B.load(Ordering::Relaxed);
