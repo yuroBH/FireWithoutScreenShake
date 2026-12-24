@@ -1,5 +1,7 @@
 # Fire without screen shake — User Guide
 
+**English** | [简体中文](README_zh.md)
+
 **Author: yuroBH**
 
 I built this mod for LMB 0.8.1. If you are using a different launcher, please test it at your own risk; if you run into problems, ask an AI assistant for help.
