@@ -1,5 +1,7 @@
 # Fire without screen shake 使用说明
 
+[English](README.md) | **简体中文**
+
 **作者：yuroBH**
 
 我是在 LMB 0.8.1 环境下做的这个模组，如使用其他启动器请自行测试，有问题请询问 AI。
