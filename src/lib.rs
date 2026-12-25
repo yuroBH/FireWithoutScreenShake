@@ -41,6 +41,18 @@ const BASE_ANCHORS: [(u64, &[u8]); 4] = [
     ),
 ];
 
+fn game_image_size(base: usize) -> Option<u32> {
+    if safe_read::<u16>(base)? != 0x5A4D {
+        return None;
+    }
+    let e_lfanew = safe_read::<u32>(base + 0x3C)?;
+    let nt = base.wrapping_add(e_lfanew as usize);
+    if safe_read::<u32>(nt)? != 0x0000_4550 {
+        return None;
+    }
+    safe_read::<u32>(nt + 0x50)
+}
+
 fn validate_game_base(base: usize) -> bool {
     if base < 0x10000 || (base & 0xFFFF) != 0 {
         return false;
@@ -56,18 +68,21 @@ fn validate_game_base(base: usize) -> bool {
             return false;
         }
     }
-    // If the PE header is readable, require the exact SizeOfImage of GTA6 1.0.2.1.
+    // Do not require one exact SizeOfImage. Launchers may append sections
+    // while keeping the same GTA6 code anchors and hook RVAs:
+    //   original GTA6 1.0.2.1 / LMB: 0xB06D000
+    //   Darner native image:        0xB073000
+    // The four anchors above are the primary identity check. If readable,
+    // just verify that the candidate starts with a plausible PE image.
     if let Some(mz) = safe_read::<u16>(base) {
         if mz != 0x5A4D {
             return false;
         }
         if let Some(e_lfanew) = safe_read::<u32>(base + 0x3C) {
             let nt = base.wrapping_add(e_lfanew as usize);
-            if safe_read::<u32>(nt) == Some(0x0000_4550) {
-                if let Some(sz) = safe_read::<u32>(nt + 0x50) {
-                    if sz as usize != 0xB06_D000 {
-                        return false;
-                    }
+            if let Some(sig) = safe_read::<u32>(nt) {
+                if sig != 0x0000_4550 {
+                    return false;
                 }
             }
         }
@@ -80,6 +95,11 @@ fn scan_game_base_once() -> Option<usize> {
     // Fast probe of the standard preferred 64-bit image base.
     if validate_game_base(0x1_4000_0000) {
         return Some(0x1_4000_0000);
+    }
+    // A launcher may execute the game image as its own main module (Darner),
+    // so check it explicitly before walking all committed regions.
+    if main_mod >= 0x10000 && validate_game_base(main_mod) {
+        return Some(main_mod);
     }
     let mut cur: usize = 0x10000;
     let mut mbi = unsafe { std::mem::zeroed::<MEMORY_BASIC_INFORMATION>() };
@@ -106,11 +126,11 @@ fn scan_game_base_once() -> Option<usize> {
         if readable {
             if ab != last_alloc {
                 last_alloc = ab;
-                if ab >= 0x10000 && ab != main_mod && validate_game_base(ab) {
+                if ab >= 0x10000 && validate_game_base(ab) {
                     return Some(ab);
                 }
             }
-            if rb != ab && rb >= 0x10000 && rb != main_mod && (rb & 0xFFFF) == 0 && validate_game_base(rb) {
+            if rb != ab && rb >= 0x10000 && (rb & 0xFFFF) == 0 && validate_game_base(rb) {
                 return Some(rb);
             }
         }
@@ -156,7 +176,10 @@ unsafe extern "system" fn boot_thread(_param: *mut c_void) -> u32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     };
-    config::log_line(&format!("found game image base={base:#x}"));
+    let image_size = game_image_size(base).unwrap_or(0);
+    config::log_line(&format!(
+        "found game image base={base:#x} size_of_image={image_size:#x}"
+    ));
 
     let report = hooks::install_all(base as u64, LOCAL_PLAYER_PED_RVA);
     config::log_line(&format!(

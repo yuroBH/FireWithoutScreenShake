@@ -17,6 +17,9 @@ use crate::memory::{
 // ============================================================================
 pub static LAST_SHOT_US: AtomicU64 = AtomicU64::new(0);
 pub static SHOT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+// Armed by a validated shot; camera-kick suppression clears this as soon as
+// the four kick fields are already near zero (or after the hard cap).
+static CAM_KICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 // ============================================================================
 // 1) Per-bullet no-spread + validated shot timestamp (`0x0253_00C2`)
@@ -69,6 +72,7 @@ extern "system" fn shot_nospread_callback(shot_ctx: u64, shot_record: u64) {
     // Always stamp validated local-player shots so camera/aim modules work even when
     // the bullet-spread module itself is toggled OFF.
     LAST_SHOT_US.store(monotonic_us(), Ordering::Relaxed);
+    CAM_KICK_ACTIVE.store(true, Ordering::Release);
 
     if !MOD_RECOIL_SPREAD.load(Ordering::Relaxed) {
         return;
@@ -183,6 +187,11 @@ fn install_shot_hook(base: u64, local_player_ped_rva: u64) -> Result<(), &'stati
 const RECOIL_CAM_SHAKE_APPLY_RVA: u64 = 0x0073_8060;
 const RECOIL_CAM_SHAKE_MODIFIER_VT_RVA: u64 = 0x066c_8430;
 const RECOIL_CAM_SHAKE_HOLD_US: u64 = 800_000;
+// Camera-kick (orbit.eval) release policy: unavoidable minimum hold while the
+// kick impulse is still arriving, then threshold-based release, with a hard cap.
+const RECOIL_CAM_KICK_MIN_US: u64 = 200_000;
+const RECOIL_CAM_KICK_MAX_US: u64 = 1_500_000;
+const RECOIL_CAM_KICK_EPS: f32 = 0.002;
 const RECOIL_CAM_SHAKE_PROLOGUE: [u8; 29] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0xC5, 0x78, 0x29, 0x44,
     0x24, 0x40, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20,
@@ -210,6 +219,29 @@ static RECOIL_CAM_NODE_TRAMP: AtomicU64 = AtomicU64::new(0);
 static RECOIL_CAM_SHAKE_TRAMP: AtomicU64 = AtomicU64::new(0);
 static RECOIL_CAM_BASE: AtomicU64 = AtomicU64::new(0);
 static RECOIL_CAM_ORBIT: AtomicU64 = AtomicU64::new(0);
+
+// Minimal vehicle/turret guard: skip camera and aim stabilizers while the local
+// player is in a vehicle, so mounted-gun camera rotation is not altered.
+const CURRENT_VEHICLE_RVA: u64 = 0x0AB7_60C8;
+static VEHICLE_GLOBAL_BASE_OK: AtomicU64 = AtomicU64::new(0);
+static VEHICLE_SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn in_vehicle() -> bool {
+    let base = RECOIL_CAM_BASE.load(Ordering::Relaxed);
+    if base <= 0x10000 {
+        return false;
+    }
+    let addr = base.wrapping_add(CURRENT_VEHICLE_RVA) as usize;
+    if VEHICLE_GLOBAL_BASE_OK.load(Ordering::Relaxed) != base {
+        if !is_readable_range(addr, 8) {
+            return false;
+        }
+        VEHICLE_GLOBAL_BASE_OK.store(base, Ordering::Relaxed);
+    }
+    let veh = unsafe { read_raw::<u64>(addr) };
+    veh > 0x10000
+}
 
 #[inline]
 fn recoil_cam_orbit_from_eval_arg(rcx: u64) -> u64 {
@@ -250,7 +282,10 @@ extern "system" fn recoil_cam_shake_apply_detour(this: u64, dt: f32, state: u64)
     let mut backup = [0u8; 0xa8];
     let mut backed_up = false;
     // Cheap gate first: outside the firing window this detour does zero memory access.
-    if MOD_SCREEN_SHAKE.load(Ordering::Relaxed) && firing_within(RECOIL_CAM_SHAKE_HOLD_US) {
+    if MOD_SCREEN_SHAKE.load(Ordering::Relaxed)
+        && !in_vehicle()
+        && firing_within(RECOIL_CAM_SHAKE_HOLD_US)
+    {
         let base = RECOIL_CAM_BASE.load(Ordering::Relaxed);
         if base > 0x10000 && this > 0x10000 && state > 0x10000 {
             let this_ok = if CAM_SHAKE_THIS_OK.load(Ordering::Relaxed) == this {
@@ -376,22 +411,82 @@ extern "system" fn recoil_cam_eval_detour(rcx: u64, rdx: u64) -> u64 {
     }
     let orig: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(tramp as usize) };
     let ret = orig(rcx, rdx);
-    if orbit > 0x10000
-        && rcx == orbit.wrapping_add(RECOIL_CAM_EVAL_ORBIT_ARG_OFF)
-        && MOD_SCREEN_SHAKE.load(Ordering::Relaxed)
-        && firing_within(RECOIL_CAM_SHAKE_HOLD_US)
-    {
-        if CAM_EVAL_ORBIT_OK.load(Ordering::Relaxed) != orbit {
-            // One validation covers all four kick fields (+0x50 .. +0x52C).
-            let ok = is_writable_range((orbit + 0x50) as usize, 0x4DC);
-            CAM_EVAL_ORBIT_OK.store(if ok { orbit } else { 0 }, Ordering::Relaxed);
-            if !ok {
-                return ret;
-            }
+    if orbit <= 0x10000 || rcx != orbit.wrapping_add(RECOIL_CAM_EVAL_ORBIT_ARG_OFF) {
+        return ret;
+    }
+    if !MOD_SCREEN_SHAKE.load(Ordering::Relaxed) || !CAM_KICK_ACTIVE.load(Ordering::Acquire) {
+        return ret;
+    }
+    if in_vehicle() {
+        // Mounted guns reuse the same camera rotation slots for turret aiming;
+        // clearing them here would amplify the turret's turn sensitivity.
+        CAM_KICK_ACTIVE.store(false, Ordering::Release);
+        if !VEHICLE_SKIP_LOGGED.swap(true, Ordering::Relaxed) {
+            log_line("camera stabilization bypassed: vehicle/turret mode");
         }
-        for off in RECOIL_CAM_KICK_CLEAR_OFFS {
-            unsafe { write_raw::<f32>((orbit + off) as usize, 0.0) };
+        return ret;
+    }
+    VEHICLE_SKIP_LOGGED.store(false, Ordering::Relaxed);
+
+    let last_shot = LAST_SHOT_US.load(Ordering::Relaxed);
+    if last_shot == 0 {
+        CAM_KICK_ACTIVE.store(false, Ordering::Release);
+        return ret;
+    }
+    let now = monotonic_us();
+    let elapsed = now.saturating_sub(last_shot);
+
+    if CAM_EVAL_ORBIT_OK.load(Ordering::Relaxed) != orbit {
+        // One validation covers all four kick fields (+0x50 .. +0x52C).
+        let ok = is_writable_range((orbit + 0x50) as usize, 0x4DC);
+        CAM_EVAL_ORBIT_OK.store(if ok { orbit } else { 0 }, Ordering::Relaxed);
+        if !ok {
+            return ret;
         }
+    }
+
+    let mut max_abs = 0.0f32;
+    let mut finite = true;
+    for off in RECOIL_CAM_KICK_CLEAR_OFFS {
+        let v = unsafe { read_raw::<f32>((orbit + off) as usize) };
+        if !v.is_finite() {
+            finite = false;
+            break;
+        }
+        max_abs = max_abs.max(v.abs());
+    }
+    if !finite {
+        CAM_KICK_ACTIVE.store(false, Ordering::Release);
+        log_line(&format!(
+            "cam kick release: reason=nonfinite elapsed_ms={:.0}",
+            elapsed as f64 / 1000.0
+        ));
+        return ret;
+    }
+
+    if elapsed > RECOIL_CAM_KICK_MAX_US {
+        CAM_KICK_ACTIVE.store(false, Ordering::Release);
+        log_line(&format!(
+            "cam kick release: reason=cap elapsed_ms={:.0} residual={:.5}",
+            elapsed as f64 / 1000.0,
+            max_abs
+        ));
+        return ret;
+    }
+
+    let should_clear = elapsed < RECOIL_CAM_KICK_MIN_US || max_abs > RECOIL_CAM_KICK_EPS;
+    if !should_clear {
+        CAM_KICK_ACTIVE.store(false, Ordering::Release);
+        log_line(&format!(
+            "cam kick release: reason=zero elapsed_ms={:.0} residual={:.5}",
+            elapsed as f64 / 1000.0,
+            max_abs
+        ));
+        return ret;
+    }
+
+    for off in RECOIL_CAM_KICK_CLEAR_OFFS {
+        unsafe { write_raw::<f32>((orbit + off) as usize, 0.0) };
     }
     ret
 }
@@ -405,6 +500,7 @@ extern "system" fn recoil_cam_node_detour(rcx: u64, rdx: u64) -> u64 {
     let ret = orig(rcx, rdx);
     if rdx > 0x10000
         && MOD_SCREEN_SHAKE.load(Ordering::Relaxed)
+        && !in_vehicle()
         && firing_within(RECOIL_CAM_SHAKE_HOLD_US)
     {
         refresh_cam_sway_nodes();
@@ -470,7 +566,10 @@ extern "system" fn recoil_aim_quat_detour(out: *mut f32) {
     let build: extern "system" fn(*mut f32, f32, f32) =
         unsafe { std::mem::transmute((base + RECOIL_AIM_QUAT_BUILDER_RVA) as usize) };
     build(out, lo, hi);
-    if MOD_RECOIL_SPREAD.load(Ordering::Relaxed) && firing_within(RECOIL_CAM_SHAKE_HOLD_US) {
+    if MOD_RECOIL_SPREAD.load(Ordering::Relaxed)
+        && !in_vehicle()
+        && firing_within(RECOIL_CAM_SHAKE_HOLD_US)
+    {
         let ident = [0.0f32, 0.0, 0.0, 1.0];
         let bytes = unsafe {
             std::slice::from_raw_parts(ident.as_ptr() as *const u8, std::mem::size_of_val(&ident))
@@ -601,6 +700,10 @@ pub fn reset_fov_baseline() {
 extern "system" fn fov_post_update() {
     crate::tick::maybe_game_tick(16_000);
     if !MOD_SCREEN_SHAKE.load(Ordering::Relaxed) {
+        return;
+    }
+    if in_vehicle() {
+        reset_fov_baseline();
         return;
     }
     let fov_addr = CAM_FOV_ADDR.load(Ordering::Relaxed) as usize;
