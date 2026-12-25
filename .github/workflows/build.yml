@@ -1,0 +1,80 @@
+name: Build release
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build DLL
+        run: cargo build --release --locked
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}"
+          }
+
+          $pkg = "package"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+
+          Copy-Item "target/release/fire_without_screen_shake.dll" "$pkg/FireWithoutScreenShake.dll"
+          Copy-Item "README.md" "$pkg/README.md"
+          Copy-Item "README_zh.md" "$pkg/README_zh.md"
+
+          $ini = @(
+            '; Fire without screen shake configuration',
+            '[modules]',
+            'recoil_spread=true',
+            'screen_shake=true',
+            'reticle_shake=true'
+          )
+          Set-Content -LiteralPath "$pkg/FireWithoutScreenShake.ini" -Value $ini -Encoding ascii
+
+          $files = @(
+            'FireWithoutScreenShake.dll',
+            'FireWithoutScreenShake.ini',
+            'README.md',
+            'README_zh.md'
+          )
+          $sums = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $pkg $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          Set-Content -LiteralPath "$pkg/SHA256SUMS.txt" -Value $sums -Encoding ascii
+
+          $zip = "FireWithoutScreenShake-$tag.zip"
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          Compress-Archive -Path "$pkg/*" -DestinationPath $zip -Force
+          "ZIP_NAME=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FireWithoutScreenShake-build
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Attach zip to release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          ZIP_NAME: ${{ env.ZIP_NAME }}
+        run: gh release upload $env:TAG_NAME $env:ZIP_NAME --clobber
