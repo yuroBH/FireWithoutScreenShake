@@ -4,7 +4,7 @@
 
 **Author: yuroBH**
 
-I built this mod for LMB 0.8.1. If you are using a different launcher, please test it at your own risk; if you run into problems, ask an AI assistant for help.
+**Version 1.0.2** uses generic game-image detection and can be loaded from the built-in `mods\` directory of launchers such as Darner and LMB. If you are using another launcher, please test it at your own risk; if you run into problems, ask an AI assistant for help.
 
 This mod removes screen shake, reticle shake, reticle bloom, and bullet spread when firing. It loads through the launcher's built-in `mods\` directory and does not depend on any other mod files.
 
@@ -23,6 +23,7 @@ The mod has only 3 main modules, with no hidden advanced sub-options. All three 
 Additional notes:
 
 - Module 2's camera hooks use caching and raw memory reads/writes instead of running `VirtualQuery` every frame; in normal use this module does not cause extra frame drops.
+- In vehicle/turret mode, camera logic that could interfere with turret turning is skipped automatically to keep turn sensitivity normal; firing spread and reticle sway fixes still apply.
 - Module 3 only handles the HUD reticle's own sway and does not change reticle bloom range. Enable Module 1 if you want the reticle to stop expanding.
 
 ## Installation
