@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
@@ -17,9 +17,34 @@ use crate::memory::{
 // ============================================================================
 pub static LAST_SHOT_US: AtomicU64 = AtomicU64::new(0);
 pub static SHOT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-// Armed by a validated shot; camera-kick suppression clears this as soon as
-// the four kick fields are already near zero (or after the hard cap).
+// Armed by a validated shot; camera-kick suppression holds the four kick
+// fields at their pre-shot baseline instead of zeroing them to an absolute 0.
 static CAM_KICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct CamKickState {
+    baseline: [f32; 4],
+    baseline_valid: bool,
+    window_id: u64,
+    window_evals: u32,
+    window_shots: u32,
+    total_shots: u64,
+}
+
+impl CamKickState {
+    const fn new() -> Self {
+        Self {
+            baseline: [0.0; 4],
+            baseline_valid: false,
+            window_id: 0,
+            window_evals: 0,
+            window_shots: 0,
+            total_shots: 0,
+        }
+    }
+}
+
+static CAM_KICK_STATE: Mutex<CamKickState> = Mutex::new(CamKickState::new());
 
 // ============================================================================
 // 1) Per-bullet no-spread + validated shot timestamp (`0x0253_00C2`)
@@ -71,8 +96,49 @@ extern "system" fn shot_nospread_callback(shot_ctx: u64, shot_record: u64) {
     }
     // Always stamp validated local-player shots so camera/aim modules work even when
     // the bullet-spread module itself is toggled OFF.
-    LAST_SHOT_US.store(monotonic_us(), Ordering::Relaxed);
-    CAM_KICK_ACTIVE.store(true, Ordering::Release);
+    let now = monotonic_us();
+    let prev_shot = LAST_SHOT_US.load(Ordering::Relaxed);
+    LAST_SHOT_US.store(now, Ordering::Relaxed);
+    let became_active = !CAM_KICK_ACTIVE.swap(true, Ordering::AcqRel);
+    let (win_id, win_shots, total_shots, base_valid, baseline) = {
+        let mut st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.total_shots = st.total_shots.saturating_add(1);
+        if became_active {
+            st.window_id = st.window_id.saturating_add(1);
+            st.window_evals = 0;
+            st.window_shots = 1;
+        } else {
+            st.window_shots = st.window_shots.saturating_add(1);
+        }
+        (
+            st.window_id,
+            st.window_shots,
+            st.total_shots,
+            st.baseline_valid,
+            st.baseline,
+        )
+    };
+    let gap_ms = if prev_shot == 0 {
+        -1.0
+    } else {
+        now.saturating_sub(prev_shot) as f64 / 1000.0
+    };
+    let orbit = RECOIL_CAM_ORBIT.load(Ordering::Relaxed);
+    log_line(&format!(
+        "shot: total={} window={} win_shots={} gap_ms={:.1} new_window={} flags[spread={},shake={},reticle={}] in_vehicle={} orbit={:#x} baseline_valid={} baseline={}",
+        total_shots,
+        win_id,
+        win_shots,
+        gap_ms,
+        became_active,
+        MOD_RECOIL_SPREAD.load(Ordering::Relaxed),
+        MOD_SCREEN_SHAKE.load(Ordering::Relaxed),
+        MOD_RETICLE_SHAKE.load(Ordering::Relaxed),
+        in_vehicle(),
+        orbit,
+        base_valid,
+        fmt4(&baseline)
+    ));
 
     if !MOD_RECOIL_SPREAD.load(Ordering::Relaxed) {
         return;
@@ -197,6 +263,14 @@ const RECOIL_CAM_SHAKE_PROLOGUE: [u8; 29] = [
     0x24, 0x40, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20,
 ];
 const RECOIL_CAM_EVAL_RVA: u64 = 0x007c_6ae0;
+// Source writer for every kick channel: generic "base + additive items" evaluator
+// at RVA 0x2A6690, called once per channel from the camera property dispatcher.
+// It writes [desc+0x10] at 0x2A669B / 0x2A66D4. Hooking it lets us clamp the value
+// immediately after the game writes it, before camera code reads the field.
+const RECOIL_CAM_KICK_WRITER_RVA: u64 = 0x002a_6690;
+const RECOIL_CAM_KICK_WRITER_PROLOGUE: [u8; 14] = [
+    0x48, 0x8B, 0x51, 0x08, 0x48, 0x8B, 0x41, 0x10, 0x44, 0x8B, 0x02, 0x44, 0x89, 0x00,
+];
 const RECOIL_CAM_NODE_GETTER_RVA: u64 = 0x002d_65d0;
 const RECOIL_CAM_ORBIT_VT_RVA: u64 = 0x065b_8c00;
 const RECOIL_CAM_SWAY_NODE_VT_RVA: u64 = 0x065c_27b0;
@@ -212,13 +286,35 @@ const RECOIL_CAM_NODE_GETTER_PROLOGUE: [u8; 19] = [
 ];
 
 static RECOIL_CAM_EVAL_HOOK: Mutex<Option<ActiveInlineHookN<14>>> = Mutex::new(None);
+static RECOIL_CAM_KICK_WRITER_HOOK: Mutex<Option<ActiveInlineHookN<14>>> = Mutex::new(None);
 static RECOIL_CAM_NODE_HOOK: Mutex<Option<ActiveInlineHookN<19>>> = Mutex::new(None);
 static RECOIL_CAM_SHAKE_HOOK: Mutex<Option<ActiveInlineHookN<29>>> = Mutex::new(None);
 static RECOIL_CAM_EVAL_TRAMP: AtomicU64 = AtomicU64::new(0);
+static RECOIL_CAM_KICK_WRITER_TRAMP: AtomicU64 = AtomicU64::new(0);
+static RECOIL_CAM_KICK_WRITER_OK: AtomicBool = AtomicBool::new(false);
 static RECOIL_CAM_NODE_TRAMP: AtomicU64 = AtomicU64::new(0);
 static RECOIL_CAM_SHAKE_TRAMP: AtomicU64 = AtomicU64::new(0);
 static RECOIL_CAM_BASE: AtomicU64 = AtomicU64::new(0);
 static RECOIL_CAM_ORBIT: AtomicU64 = AtomicU64::new(0);
+
+// Baseline mirror for the writer detour (lock-free read in the hot path).
+static CAM_KICK_BASELINE_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static CAM_KICK_BASELINE_PUBLISHED: AtomicBool = AtomicBool::new(false);
+// Per-eval diagnostics: what the game tried to write before writer-level clamping.
+static CAM_KICK_FRAME_WRITES: AtomicU32 = AtomicU32::new(0);
+static CAM_KICK_FRAME_CLAMPED: AtomicU32 = AtomicU32::new(0);
+static CAM_KICK_FRAME_MAX_DELTA_BITS: AtomicU32 = AtomicU32::new(0);
+static CAM_KICK_FRAME_GAME_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 
 // Minimal vehicle/turret guard: skip camera and aim stabilizers while the local
 // player is in a vehicle, so mounted-gun camera rotation is not altered.
@@ -262,6 +358,135 @@ fn recoil_cam_orbit_from_eval_arg(rcx: u64) -> u64 {
     } else {
         0
     }
+}
+
+#[inline]
+fn kick_fields_finite(vals: &[f32; 4]) -> bool {
+    vals.iter().all(|v| v.is_finite())
+}
+
+#[inline]
+fn read_kick_fields(orbit: u64) -> [f32; 4] {
+    let mut vals = [0.0f32; 4];
+    for (i, off) in RECOIL_CAM_KICK_CLEAR_OFFS.iter().enumerate() {
+        vals[i] = unsafe { read_raw::<f32>((orbit + *off) as usize) };
+    }
+    vals
+}
+
+#[inline]
+fn write_kick_fields(orbit: u64, vals: &[f32; 4]) {
+    for (i, off) in RECOIL_CAM_KICK_CLEAR_OFFS.iter().enumerate() {
+        unsafe { write_raw::<f32>((orbit + *off) as usize, vals[i]) };
+    }
+}
+
+#[inline]
+fn publish_kick_baseline(baseline: &[f32; 4]) {
+    for (i, v) in baseline.iter().enumerate() {
+        CAM_KICK_BASELINE_BITS[i].store(v.to_bits(), Ordering::Release);
+    }
+    CAM_KICK_BASELINE_PUBLISHED.store(true, Ordering::Release);
+}
+
+#[inline]
+fn unpublish_kick_baseline() {
+    CAM_KICK_BASELINE_PUBLISHED.store(false, Ordering::Release);
+}
+
+#[inline]
+fn published_kick_baseline() -> Option<[f32; 4]> {
+    if !CAM_KICK_BASELINE_PUBLISHED.load(Ordering::Acquire) {
+        return None;
+    }
+    let vals = [
+        f32::from_bits(CAM_KICK_BASELINE_BITS[0].load(Ordering::Acquire)),
+        f32::from_bits(CAM_KICK_BASELINE_BITS[1].load(Ordering::Acquire)),
+        f32::from_bits(CAM_KICK_BASELINE_BITS[2].load(Ordering::Acquire)),
+        f32::from_bits(CAM_KICK_BASELINE_BITS[3].load(Ordering::Acquire)),
+    ];
+    if kick_fields_finite(&vals) {
+        Some(vals)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn reset_kick_frame_stats(baseline: &[f32; 4]) {
+    CAM_KICK_FRAME_WRITES.store(0, Ordering::Relaxed);
+    CAM_KICK_FRAME_CLAMPED.store(0, Ordering::Relaxed);
+    CAM_KICK_FRAME_MAX_DELTA_BITS.store(0, Ordering::Relaxed);
+    for i in 0..4 {
+        CAM_KICK_FRAME_GAME_BITS[i].store(baseline[i].to_bits(), Ordering::Relaxed);
+    }
+}
+
+// Runs immediately after the game's kick-channel writer computed and stored the
+// new value, but still inside the camera evaluation that will read it. During an
+// active shot window we capture the game's would-be value for release detection
+// and reset the field to the pre-shot baseline before the caller can consume it.
+extern "system" fn recoil_cam_kick_writer_detour(desc: u64) {
+    let tramp = RECOIL_CAM_KICK_WRITER_TRAMP.load(Ordering::Acquire);
+    if tramp == 0 {
+        return;
+    }
+    let orig: extern "system" fn(u64) = unsafe { std::mem::transmute(tramp as usize) };
+    let mut matched: Option<(usize, u64, [f32; 4])> = None;
+    let orbit = RECOIL_CAM_ORBIT.load(Ordering::Acquire);
+    if desc > 0x10000
+        && orbit > 0x10000
+        && CAM_KICK_ACTIVE.load(Ordering::Acquire)
+        && MOD_SCREEN_SHAKE.load(Ordering::Relaxed)
+        && !in_vehicle()
+    {
+        let dst = unsafe { read_raw::<u64>((desc + 0x10) as usize) };
+        for (i, off) in RECOIL_CAM_KICK_CLEAR_OFFS.iter().enumerate() {
+            if dst == orbit.wrapping_add(*off) {
+                if let Some(baseline) = published_kick_baseline() {
+                    matched = Some((i, dst, baseline));
+                }
+                break;
+            }
+        }
+    }
+    orig(desc);
+    if let Some((i, dst, baseline)) = matched {
+        let would_be = unsafe { read_raw::<f32>(dst as usize) };
+        if would_be.is_finite() {
+            CAM_KICK_FRAME_GAME_BITS[i].store(would_be.to_bits(), Ordering::Relaxed);
+            let delta = (would_be - baseline[i]).abs();
+            if delta.is_finite() {
+                CAM_KICK_FRAME_MAX_DELTA_BITS.fetch_max(delta.to_bits(), Ordering::Relaxed);
+            }
+        }
+        CAM_KICK_FRAME_WRITES.fetch_add(1, Ordering::Relaxed);
+        unsafe { write_raw::<f32>(dst as usize, baseline[i]) };
+        CAM_KICK_FRAME_CLAMPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn kick_delta(vals: &[f32; 4], baseline: &[f32; 4]) -> [f32; 4] {
+    [
+        vals[0] - baseline[0],
+        vals[1] - baseline[1],
+        vals[2] - baseline[2],
+        vals[3] - baseline[3],
+    ]
+}
+
+#[inline]
+fn max_abs4(vals: &[f32; 4]) -> f32 {
+    vals.iter()
+        .fold(0.0f32, |acc, v| acc.max(v.abs()))
+}
+
+fn fmt4(vals: &[f32; 4]) -> String {
+    format!(
+        "[{:.6},{:.6},{:.6},{:.6}]",
+        vals[0], vals[1], vals[2], vals[3]
+    )
 }
 
 #[inline]
@@ -409,84 +634,275 @@ extern "system" fn recoil_cam_eval_detour(rcx: u64, rdx: u64) -> u64 {
     if orbit > 0x10000 {
         RECOIL_CAM_ORBIT.store(orbit, Ordering::Release);
     }
+    let orbit_arg_ok = orbit > 0x10000
+        && rcx == orbit.wrapping_add(RECOIL_CAM_EVAL_ORBIT_ARG_OFF);
+    let screen_on = MOD_SCREEN_SHAKE.load(Ordering::Relaxed);
+    let mut fields_ready = false;
+    let mut vehicle = false;
+    if orbit_arg_ok && screen_on {
+        vehicle = in_vehicle();
+        if !vehicle {
+            if CAM_EVAL_ORBIT_OK.load(Ordering::Relaxed) != orbit {
+                // One validation covers all four kick fields (+0x50 .. +0x52C).
+                let ok = is_writable_range((orbit + 0x50) as usize, 0x4DC);
+                CAM_EVAL_ORBIT_OK.store(if ok { orbit } else { 0 }, Ordering::Relaxed);
+            }
+            fields_ready = CAM_EVAL_ORBIT_OK.load(Ordering::Relaxed) == orbit;
+        }
+    }
+
+    let active_shot = CAM_KICK_ACTIVE.load(Ordering::Acquire);
+    let mut hold_active = false;
+    let mut baseline_fallback = false;
+    let mut raw_pre = [0.0f32; 4];
+    let mut baseline = [0.0f32; 4];
+
+    if fields_ready && active_shot && !vehicle {
+        raw_pre = read_kick_fields(orbit);
+        if kick_fields_finite(&raw_pre) {
+            let mut st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.baseline_valid {
+                st.baseline = raw_pre;
+                st.baseline_valid = true;
+                baseline_fallback = true;
+            }
+            baseline = st.baseline;
+            drop(st);
+            if kick_fields_finite(&baseline) {
+                publish_kick_baseline(&baseline);
+                // Hold the pre-shot baseline before camera evaluation, so the game's
+                // new shot kick is never added on top of it.
+                write_kick_fields(orbit, &baseline);
+                reset_kick_frame_stats(&baseline);
+                hold_active = true;
+            }
+        }
+    }
+
     let orig: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(tramp as usize) };
     let ret = orig(rcx, rdx);
-    if orbit <= 0x10000 || rcx != orbit.wrapping_add(RECOIL_CAM_EVAL_ORBIT_ARG_OFF) {
+
+    if orbit_arg_ok && screen_on && !vehicle {
+        if hold_active {
+            let raw_post = read_kick_fields(orbit);
+            // Restore the baseline again after orig; fields stay constant for the
+            // entire firing window, so releasing the window cannot create a step.
+            write_kick_fields(orbit, &baseline);
+
+            let (win_id, win_eval, win_shots) = {
+                let mut st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                st.window_evals = st.window_evals.saturating_add(1);
+                (st.window_id, st.window_evals, st.window_shots)
+            };
+            let now = monotonic_us();
+            let last_shot = LAST_SHOT_US.load(Ordering::Relaxed);
+            let elapsed_us = if last_shot == 0 {
+                u64::MAX
+            } else {
+                now.saturating_sub(last_shot)
+            };
+            let elapsed_ms = if last_shot == 0 {
+                -1.0
+            } else {
+                elapsed_us as f64 / 1000.0
+            };
+            let delta_pre = kick_delta(&raw_pre, &baseline);
+            let delta_post = kick_delta(&raw_post, &baseline);
+            let raw_max_delta = max_abs4(&delta_pre).max(max_abs4(&delta_post));
+            let writer_used = RECOIL_CAM_KICK_WRITER_OK.load(Ordering::Relaxed);
+            let writer_writes = CAM_KICK_FRAME_WRITES.load(Ordering::Relaxed);
+            let writer_clamped = CAM_KICK_FRAME_CLAMPED.load(Ordering::Relaxed);
+            let game_would = [
+                f32::from_bits(CAM_KICK_FRAME_GAME_BITS[0].load(Ordering::Relaxed)),
+                f32::from_bits(CAM_KICK_FRAME_GAME_BITS[1].load(Ordering::Relaxed)),
+                f32::from_bits(CAM_KICK_FRAME_GAME_BITS[2].load(Ordering::Relaxed)),
+                f32::from_bits(CAM_KICK_FRAME_GAME_BITS[3].load(Ordering::Relaxed)),
+            ];
+            let game_delta = kick_delta(&game_would, &baseline);
+            let game_max_delta =
+                f32::from_bits(CAM_KICK_FRAME_MAX_DELTA_BITS.load(Ordering::Relaxed));
+            // With the writer hook active, release must follow what the game tried to
+            // write (captured before clamping), not the already-clamped field values.
+            let max_delta = if writer_used && writer_writes > 0 {
+                game_max_delta
+            } else {
+                raw_max_delta
+            };
+
+            if win_eval <= 3 || win_eval % 5 == 0 {
+                log_line(&format!(
+                    "cam eval: window={} eval={} shots={} elapsed_ms={:.1} raw_pre={} baseline={} delta_pre={} raw_post={} delta_post={} game_would={} game_delta={} game_max_delta={:.6} max_delta={:.6} writer_used={} writer_writes={} writer_clamped={} hold=baseline{} orbit={:#x}",
+                    win_id,
+                    win_eval,
+                    win_shots,
+                    elapsed_ms,
+                    fmt4(&raw_pre),
+                    fmt4(&baseline),
+                    fmt4(&delta_pre),
+                    fmt4(&raw_post),
+                    fmt4(&delta_post),
+                    fmt4(&game_would),
+                    fmt4(&game_delta),
+                    game_max_delta,
+                    max_delta,
+                    writer_used,
+                    writer_writes,
+                    writer_clamped,
+                    if baseline_fallback { " fallback_init" } else { "" },
+                    orbit
+                ));
+            }
+
+            if last_shot == 0 || elapsed_us > RECOIL_CAM_KICK_MAX_US {
+                let reason = if last_shot == 0 { "no_shot" } else { "cap" };
+                if LAST_SHOT_US.load(Ordering::Relaxed) == last_shot {
+                    CAM_KICK_ACTIVE.store(false, Ordering::Release);
+                    log_line(&format!(
+                        "cam kick release: window={} reason={} elapsed_ms={:.1} eval={} shots={} raw_pre={} baseline={} raw_post={} max_delta={:.6} game_would={} game_delta={} game_max_delta={:.6} writer_writes={} writer_clamped={}",
+                        win_id,
+                        reason,
+                        elapsed_ms,
+                        win_eval,
+                        win_shots,
+                        fmt4(&raw_pre),
+                        fmt4(&baseline),
+                        fmt4(&raw_post),
+                        max_delta,
+                        fmt4(&game_would),
+                        fmt4(&game_delta),
+                        game_max_delta,
+                        writer_writes,
+                        writer_clamped
+                    ));
+                }
+                return ret;
+            }
+            if elapsed_us >= RECOIL_CAM_KICK_MIN_US && max_delta <= RECOIL_CAM_KICK_EPS {
+                if LAST_SHOT_US.load(Ordering::Relaxed) == last_shot {
+                    CAM_KICK_ACTIVE.store(false, Ordering::Release);
+                    log_line(&format!(
+                        "cam kick release: window={} reason=delta_zero elapsed_ms={:.1} eval={} shots={} raw_pre={} baseline={} raw_post={} max_delta={:.6} game_would={} game_delta={} game_max_delta={:.6} writer_writes={} writer_clamped={}",
+                        win_id,
+                        elapsed_ms,
+                        win_eval,
+                        win_shots,
+                        fmt4(&raw_pre),
+                        fmt4(&baseline),
+                        fmt4(&raw_post),
+                        max_delta,
+                        fmt4(&game_would),
+                        fmt4(&game_delta),
+                        game_max_delta,
+                        writer_writes,
+                        writer_clamped
+                    ));
+                }
+            }
+            return ret;
+        }
+
+        if active_shot && !vehicle && !kick_fields_finite(&raw_pre) {
+            let last_shot = LAST_SHOT_US.load(Ordering::Relaxed);
+            let (win_id, win_shots) = {
+                let st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                (st.window_id, st.window_shots)
+            };
+            if LAST_SHOT_US.load(Ordering::Relaxed) == last_shot {
+                CAM_KICK_ACTIVE.store(false, Ordering::Release);
+                let elapsed_ms = if last_shot == 0 {
+                    -1.0
+                } else {
+                    monotonic_us().saturating_sub(last_shot) as f64 / 1000.0
+                };
+                log_line(&format!(
+                    "cam kick release: window={} reason=nonfinite elapsed_ms={:.1} shots={} raw_pre={}",
+                    win_id,
+                    elapsed_ms,
+                    win_shots,
+                    fmt4(&raw_pre)
+                ));
+            }
+            return ret;
+        }
+
+        // Outside a firing window, always refresh the pre-shot baseline from the
+        // game's own post-eval values.
+        if !CAM_KICK_ACTIVE.load(Ordering::Acquire) {
+            let vals = read_kick_fields(orbit);
+            if kick_fields_finite(&vals) {
+                let initialized = {
+                    let mut st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if CAM_KICK_ACTIVE.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        let was_valid = st.baseline_valid;
+                        st.baseline = vals;
+                        st.baseline_valid = true;
+                        publish_kick_baseline(&vals);
+                        !was_valid
+                    }
+                };
+                if initialized {
+                    log_line(&format!(
+                        "cam kick baseline: initialized orbit={:#x} values={}",
+                        orbit,
+                        fmt4(&vals)
+                    ));
+                }
+            }
+        }
         return ret;
     }
-    if !MOD_SCREEN_SHAKE.load(Ordering::Relaxed) || !CAM_KICK_ACTIVE.load(Ordering::Acquire) {
-        return ret;
-    }
-    if in_vehicle() {
-        // Mounted guns reuse the same camera rotation slots for turret aiming;
-        // clearing them here would amplify the turret's turn sensitivity.
-        CAM_KICK_ACTIVE.store(false, Ordering::Release);
+
+    if orbit_arg_ok && screen_on && vehicle {
+        let was_active = CAM_KICK_ACTIVE.swap(false, Ordering::Release);
+        let (win_id, win_shots) = {
+            let mut st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let meta = (st.window_id, st.window_shots);
+            st.baseline_valid = false;
+            unpublish_kick_baseline();
+            meta
+        };
+        if was_active {
+            let last_shot = LAST_SHOT_US.load(Ordering::Relaxed);
+            let elapsed_ms = if last_shot == 0 {
+                -1.0
+            } else {
+                monotonic_us().saturating_sub(last_shot) as f64 / 1000.0
+            };
+            log_line(&format!(
+                "cam kick release: window={} reason=vehicle elapsed_ms={:.1} shots={} baseline_reset=1",
+                win_id, elapsed_ms, win_shots
+            ));
+        }
         if !VEHICLE_SKIP_LOGGED.swap(true, Ordering::Relaxed) {
             log_line("camera stabilization bypassed: vehicle/turret mode");
         }
         return ret;
     }
-    VEHICLE_SKIP_LOGGED.store(false, Ordering::Relaxed);
 
-    let last_shot = LAST_SHOT_US.load(Ordering::Relaxed);
-    if last_shot == 0 {
-        CAM_KICK_ACTIVE.store(false, Ordering::Release);
-        return ret;
-    }
-    let now = monotonic_us();
-    let elapsed = now.saturating_sub(last_shot);
-
-    if CAM_EVAL_ORBIT_OK.load(Ordering::Relaxed) != orbit {
-        // One validation covers all four kick fields (+0x50 .. +0x52C).
-        let ok = is_writable_range((orbit + 0x50) as usize, 0x4DC);
-        CAM_EVAL_ORBIT_OK.store(if ok { orbit } else { 0 }, Ordering::Relaxed);
-        if !ok {
-            return ret;
+    if !screen_on {
+        VEHICLE_SKIP_LOGGED.store(false, Ordering::Relaxed);
+        let was_active = CAM_KICK_ACTIVE.swap(false, Ordering::Release);
+        let (win_id, win_shots) = {
+            let mut st = CAM_KICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let meta = (st.window_id, st.window_shots);
+            st.baseline_valid = false;
+            unpublish_kick_baseline();
+            meta
+        };
+        if was_active {
+            let last_shot = LAST_SHOT_US.load(Ordering::Relaxed);
+            let elapsed_ms = if last_shot == 0 {
+                -1.0
+            } else {
+                monotonic_us().saturating_sub(last_shot) as f64 / 1000.0
+            };
+            log_line(&format!(
+                "cam kick release: window={} reason=module_off elapsed_ms={:.1} shots={} baseline_reset=1",
+                win_id, elapsed_ms, win_shots
+            ));
         }
-    }
-
-    let mut max_abs = 0.0f32;
-    let mut finite = true;
-    for off in RECOIL_CAM_KICK_CLEAR_OFFS {
-        let v = unsafe { read_raw::<f32>((orbit + off) as usize) };
-        if !v.is_finite() {
-            finite = false;
-            break;
-        }
-        max_abs = max_abs.max(v.abs());
-    }
-    if !finite {
-        CAM_KICK_ACTIVE.store(false, Ordering::Release);
-        log_line(&format!(
-            "cam kick release: reason=nonfinite elapsed_ms={:.0}",
-            elapsed as f64 / 1000.0
-        ));
-        return ret;
-    }
-
-    if elapsed > RECOIL_CAM_KICK_MAX_US {
-        CAM_KICK_ACTIVE.store(false, Ordering::Release);
-        log_line(&format!(
-            "cam kick release: reason=cap elapsed_ms={:.0} residual={:.5}",
-            elapsed as f64 / 1000.0,
-            max_abs
-        ));
-        return ret;
-    }
-
-    let should_clear = elapsed < RECOIL_CAM_KICK_MIN_US || max_abs > RECOIL_CAM_KICK_EPS;
-    if !should_clear {
-        CAM_KICK_ACTIVE.store(false, Ordering::Release);
-        log_line(&format!(
-            "cam kick release: reason=zero elapsed_ms={:.0} residual={:.5}",
-            elapsed as f64 / 1000.0,
-            max_abs
-        ));
-        return ret;
-    }
-
-    for off in RECOIL_CAM_KICK_CLEAR_OFFS {
-        unsafe { write_raw::<f32>((orbit + off) as usize, 0.0) };
     }
     ret
 }
@@ -836,6 +1252,7 @@ fn install_cam_fov_entry_hook(base: u64) -> Result<(), &'static str> {
 pub struct HookReport {
     pub shot: bool,
     pub cam_eval: bool,
+    pub cam_kick_writer: bool,
     pub cam_node: bool,
     pub cam_shake: bool,
     pub aim_quat: bool,
@@ -859,6 +1276,18 @@ pub fn install_all(base: u64, local_player_ped_rva: u64) -> HookReport {
         &mut RECOIL_CAM_EVAL_HOOK.lock().unwrap_or_else(|e| e.into_inner()),
         &RECOIL_CAM_EVAL_TRAMP,
     );
+    let kick_writer = install_inline_hook_n(
+        (base + RECOIL_CAM_KICK_WRITER_RVA) as usize,
+        &RECOIL_CAM_KICK_WRITER_PROLOGUE,
+        recoil_cam_kick_writer_detour as *const () as usize,
+        &mut RECOIL_CAM_KICK_WRITER_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        &RECOIL_CAM_KICK_WRITER_TRAMP,
+    );
+    if kick_writer.is_ok() {
+        RECOIL_CAM_KICK_WRITER_OK.store(true, Ordering::Release);
+    }
     let node = install_inline_hook_n(
         (base + RECOIL_CAM_NODE_GETTER_RVA) as usize,
         &RECOIL_CAM_NODE_GETTER_PROLOGUE,
@@ -874,9 +1303,11 @@ pub fn install_all(base: u64, local_player_ped_rva: u64) -> HookReport {
         &RECOIL_CAM_SHAKE_TRAMP,
     );
     log_line(&format!(
-        "hook cam_eval={} ({}) cam_node={} ({}) cam_shake={} ({})",
+        "hook cam_eval={} ({}) cam_kick_writer={} ({}) cam_node={} ({}) cam_shake={} ({})",
         eval.is_ok(),
         eval.err().unwrap_or("ok"),
+        kick_writer.is_ok(),
+        kick_writer.err().unwrap_or("ok"),
         node.is_ok(),
         node.err().unwrap_or("ok"),
         shake.is_ok(),
@@ -922,6 +1353,7 @@ pub fn install_all(base: u64, local_player_ped_rva: u64) -> HookReport {
     HookReport {
         shot: shot.is_ok(),
         cam_eval: eval.is_ok(),
+        cam_kick_writer: kick_writer.is_ok(),
         cam_node: node.is_ok(),
         cam_shake: shake.is_ok(),
         aim_quat: aim.is_ok(),
@@ -932,6 +1364,11 @@ pub fn install_all(base: u64, local_player_ped_rva: u64) -> HookReport {
 
 pub fn cleanup_hooks() {
     LAST_SHOT_US.store(0, Ordering::Relaxed);
+    CAM_KICK_ACTIVE.store(false, Ordering::Release);
+    unpublish_kick_baseline();
+    if let Ok(mut st) = CAM_KICK_STATE.lock() {
+        *st = CamKickState::new();
+    }
     SHOT_LOCAL_PED_PTR_ADDR.store(0, Ordering::Relaxed);
     SHOT_HOOK_INSTALLED.store(false, Ordering::Relaxed);
     if let Ok(mut g) = SHOT_NOSPREAD_HOOK.lock() {
@@ -950,6 +1387,10 @@ pub fn cleanup_hooks() {
             }
         }
     }
+    if let Ok(mut slot) = RECOIL_CAM_KICK_WRITER_HOOK.lock() {
+        uninstall_inline_hook_n(&mut slot, &RECOIL_CAM_KICK_WRITER_TRAMP);
+    }
+    RECOIL_CAM_KICK_WRITER_OK.store(false, Ordering::Release);
     if let Ok(mut slot) = RECOIL_CAM_EVAL_HOOK.lock() {
         uninstall_inline_hook_n(&mut slot, &RECOIL_CAM_EVAL_TRAMP);
     }
