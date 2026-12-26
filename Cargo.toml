@@ -1,6 +1,6 @@
 [package]
 name = "fire_without_screen_shake"
-version = "1.0.2"
+version = "1.0.4"
 authors = ["yuroBH"]
 description = "Fire without screen shake standalone mod by yuroBH"
 edition = "2021"
