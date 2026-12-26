@@ -12,7 +12,7 @@ use crate::memory::{
 };
 
 // ============================================================================
-// Shared timing: every validated local-player shot updates LAST_SHOT_US, even
+// Shared timing: every validated local-player shot updates LAST_SHOT_US, even9
 // when the merged module 1 (recoil/spread) is OFF, so modules 2 still detects firing.
 // ============================================================================
 pub static LAST_SHOT_US: AtomicU64 = AtomicU64::new(0);
