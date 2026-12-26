@@ -150,8 +150,9 @@ unsafe extern "system" fn boot_thread(_param: *mut c_void) -> u32 {
     config::load_config();
     let _ = std::fs::write(config::log_path(), ""); // fresh log for this run
     config::log_line(&format!(
-        "==== Fire without screen shake standalone starting pid={} ====",
-        std::process::id()
+        "==== Fire without screen shake standalone starting pid={} version={} ====",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
     ));
     config::log_line(&format!(
         "config: recoil_spread={} screen_shake={} reticle_shake={} dir={}",
@@ -164,6 +165,13 @@ unsafe extern "system" fn boot_thread(_param: *mut c_void) -> u32 {
         "ui_language={}",
         if config::is_zh() { "zh" } else { "en" }
     ));
+    config::log_line(&format!(
+        "build: version={} camera_kick_mode=writer_clamp rich_log=3",
+        env!("CARGO_PKG_VERSION")
+    ));
+    config::log_line(
+        "log fields: raw_pre=kick fields before hold; baseline=held pre-shot values; delta_pre=raw_pre-baseline; raw_post=fields after orig; delta_post=raw_post-baseline; game_would=value game writer tried to store before writer clamp; game_delta=game_would-baseline; game_max_delta=release metric from writer would-be values; writer_writes/writer_clamped=source writer hook hit counts; elapsed_ms=time since last shot",
+    );
 
     let mut attempts = 0u32;
     let base = loop {
@@ -183,9 +191,10 @@ unsafe extern "system" fn boot_thread(_param: *mut c_void) -> u32 {
 
     let report = hooks::install_all(base as u64, LOCAL_PLAYER_PED_RVA);
     config::log_line(&format!(
-        "hooks summary: shot={} cam_eval={} cam_node={} cam_shake={} aim_quat={} reticle={} fov={}",
+        "hooks summary: shot={} cam_eval={} cam_kick_writer={} cam_node={} cam_shake={} aim_quat={} reticle={} fov={}",
         report.shot,
         report.cam_eval,
+        report.cam_kick_writer,
         report.cam_node,
         report.cam_shake,
         report.aim_quat,
