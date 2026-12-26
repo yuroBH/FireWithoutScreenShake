@@ -4,7 +4,7 @@
 
 **Author: yuroBH**
 
-**Version 1.0.2** uses generic game-image detection and can be loaded from the built-in `mods\` directory of launchers such as Darner and LMB. If you are using another launcher, please test it at your own risk; if you run into problems, ask an AI assistant for help.
+**Version 1.0.4**: rewrote the feature implementation logic. It can be loaded from the built-in `mods\` directory of launchers such as Darner and LMB. If you are using another launcher, please test it at your own risk; if you run into problems, ask an AI assistant for help.
 
 This mod removes screen shake, reticle shake, reticle bloom, and bullet spread when firing. It loads through the launcher's built-in `mods\` directory and does not depend on any other mod files.
 
